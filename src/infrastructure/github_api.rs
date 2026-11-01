@@ -97,7 +97,8 @@ impl GitHubClient {
 
     /// Fetch all repositories for the authenticated user
     /// Includes personal repos and repos from all organizations
-    /// Skips archived repositories
+    /// Skips archived repositories. Failed organization requests warn and skip
+    /// the remaining pages for that organization, retaining repos already fetched.
     pub async fn fetch_repos(&self) -> Result<Vec<Repo>> {
         let mut repos = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
@@ -162,16 +163,16 @@ impl GitHubClient {
 
         // Then fetch repos for each organization
         let orgs = self.fetch_orgs().await?;
+        let current_user = self.client.current().user().await?;
         for org in &orgs {
             // Skip the user's personal login as we already fetched those repos
-            let current_user = self.client.current().user().await?;
             if org.login == current_user.login {
                 continue;
             }
 
             let mut page = 1u32;
             loop {
-                let page_repos: Vec<octocrab::models::Repository> = self
+                let page_repos: Vec<octocrab::models::Repository> = match self
                     .client
                     .get(
                         format!(
@@ -181,9 +182,16 @@ impl GitHubClient {
                         None::<&()>,
                     )
                     .await
-                    .with_context(|| {
-                        format!("Failed to fetch repositories for org {}", org.login)
-                    })?;
+                {
+                    Ok(repos) => repos,
+                    Err(error) => {
+                        eprintln!(
+                            "Warning: failed to fetch repositories for org {} (page {}): {}. Continuing with other organizations.",
+                            org.login, page, error
+                        );
+                        break;
+                    }
+                };
 
                 let count = page_repos.len();
 
@@ -404,6 +412,74 @@ impl GitHubClient {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn blocked_org_does_not_prevent_fetching_other_repos() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut server = mockito::Server::new_async().await;
+        let user = json!({
+            "login": "me", "id": 1, "node_id": "user1",
+            "avatar_url": "https://example.com/avatar",
+            "gravatar_id": "", "url": "https://example.com/users/me",
+            "html_url": "https://example.com/me",
+            "followers_url": "https://example.com/followers",
+            "following_url": "https://example.com/following",
+            "gists_url": "https://example.com/gists",
+            "starred_url": "https://example.com/starred",
+            "subscriptions_url": "https://example.com/subscriptions",
+            "organizations_url": "https://example.com/organizations",
+            "repos_url": "https://example.com/repos",
+            "events_url": "https://example.com/events",
+            "received_events_url": "https://example.com/received_events",
+            "type": "User", "site_admin": false
+        });
+        let repo = |id, name: &str| json!({
+            "id": id, "node_id": format!("repo{id}"), "name": name,
+            "full_name": format!("me/{name}"), "owner": user.clone(),
+            "private": false, "archived": false,
+            "html_url": format!("https://example.com/me/{name}"),
+            "url": format!("https://example.com/repos/me/{name}"),
+            "fork": false
+        });
+        let _user = server.mock("GET", "/user")
+            .with_header("content-type", "application/json")
+            .with_body(user.to_string()).create_async().await;
+        let personal = server.mock("GET", "/user/repos?page=1&per_page=100&sort=updated&type=all")
+            .with_header("content-type", "application/json")
+            .with_body(json!([repo(10, "personal")]).to_string())
+            .create_async().await;
+        let org = |id, login: &str| json!({
+            "id": id, "login": login, "node_id": format!("org{id}"),
+            "url": "https://example.com/org", "repos_url": "https://example.com/repos",
+            "events_url": "https://example.com/events", "hooks_url": "https://example.com/hooks",
+            "issues_url": "https://example.com/issues", "members_url": "https://example.com/members",
+            "public_members_url": "https://example.com/members", "avatar_url": "https://example.com/avatar"
+        });
+        let _orgs = server.mock("GET", "/user/orgs?page=1&per_page=100")
+            .with_header("content-type", "application/json")
+            .with_body(json!([
+                org(2, "blocked"), org(3, "allowed")
+            ]).to_string()).create_async().await;
+        let blocked = server.mock("GET", "/orgs/blocked/repos?page=1&per_page=100&sort=updated&type=all")
+            .with_status(403).with_header("content-type", "application/json")
+            .with_body(json!({"message": "Organization requires two-factor authentication", "documentation_url": "https://docs.github.com"}).to_string())
+            .expect(1).create_async().await;
+        let allowed = server.mock("GET", "/orgs/allowed/repos?page=1&per_page=100&sort=updated&type=all")
+            .with_header("content-type", "application/json")
+            .with_body(json!([repo(20, "accessible")]).to_string())
+            .expect(1).create_async().await;
+        let client = GitHubClient {
+            client: Octocrab::builder().base_uri(server.url()).unwrap().build().unwrap(),
+        };
+
+        let repos = client.fetch_repos().await.unwrap();
+        assert_eq!(repos.len(), 2);
+        personal.assert_async().await;
+        blocked.assert_async().await;
+        allowed.assert_async().await;
+    }
 
     #[test]
     fn test_owner_map_logic() {
