@@ -44,7 +44,7 @@ jobs:
             asset_name: gg-macos-x86_64
 
           - release_for: macOS-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             binary_path: target/aarch64-apple-darwin/release/gg
             asset_name: gg-macos-aarch64
